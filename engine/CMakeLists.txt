@@ -1144,6 +1144,10 @@ if(STRATA_NATIVE_EXPERTS)
       add_executable(dense_mmq_bench src/prefill/dense_mmq_bench.cu)
       target_include_directories(dense_mmq_bench PRIVATE ${_strata_gpu_include_directories})
       target_link_libraries(dense_mmq_bench PRIVATE strata_prefill strata_mmq strata_engine strata_kernels strata_kernels_cpu strata_artifact ggml-cpu ggml-base ${_strata_gpu_runtime_target})
+      # Lisa (Dec 26): the attn_qkv split's slicing contract (K/V bitwise, Q within int8 bound).
+      add_executable(qkv_split_test src/prefill/qkv_split_test.cu)
+      target_include_directories(qkv_split_test PRIVATE ${_strata_gpu_include_directories})
+      target_link_libraries(qkv_split_test PRIVATE strata_prefill strata_mmq strata_engine strata_kernels strata_kernels_cpu strata_artifact ggml-cpu ggml-base ${_strata_gpu_runtime_target})
     endif()
     if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60 AND TARGET ggml-base)
       # STRATA_EXPERT_NIBBLE (include/strata/core/expert_nibble.hpp): the 4-bit gate/up expert slots against the

@@ -4866,9 +4866,38 @@ struct ColdTrace {
     }
 };
 ColdTrace g_cold;
+// The attn_qkv split's (native_proj) q block of the GDN q|k|v channel layout; 0 when the tensor is not the
+// fused GDN qkv (widths from the compiled geometry: q = ssm_k_heads * ssm_state_size, then k, then v).
+inline int64_t qkv_q_rows(const core::ModelGeometry& g, const core::WeightRef& w) {
+    return w.ne1 == g.ssm_conv_channels && w.ne0 == g.n_embd ? g.ssm_k_heads * g.ssm_state_size : 0;
+}
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr) {
+                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr,
+                 int64_t mmq_rows = 0) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    // STRATA_DENSE_MMQ_QKV_SPLIT (branch default on, needs STRATA_DENSE_MMQ=1 to do anything): the fused GDN
+    // attn_qkv takes the int8 lane for its Q channels only, K/V stay on FP16.  The skip list keeps the WHOLE
+    // product on FP16 because the K/V the decode reads are written from int8-rounded activations (MTP acceptance);
+    // Q only feeds the chunk's attention scores, never the state.  Row-slicing a block matrix is exact: blocks are
+    // 32 rows of K and the q block (ssm_k_heads * ssm_state_size) is a multiple of 32, so the K/V GEMM reads the
+    // same weight bytes it always did and writes the same bits.  mmq_rows > 0 is the caller's geometry check.
+    static const bool qkv_split = [] {
+        const char* e = std::getenv("STRATA_DENSE_MMQ_QKV_SPLIT");
+        return e ? e[0] == '1' : true;
+    }();
+    if (qkv_split && mmq_rows > 0 && mmq_rows < w->ne1 && w->ne0 % 256 == 0) {
+        const int64_t N = w->ne1, K = w->ne0;
+        const int64_t ld = ldy > 0 ? ldy : N;
+        const auto* blocks = static_cast<const uint8_t*>(w->native_data);
+        const size_t q_bytes = strata::prefill::mmq::matrix_bytes(w->native_type, mmq_rows, K);
+        const bool ct = g_cold.begin();
+        gm.native(X, w->native_type, blocks, Y, T, mmq_rows, K, ld, 0.0f, ldx, X_bf16);
+        gm.set_dense_mmq(false);
+        gm.native(X, w->native_type, blocks + q_bytes, Y + mmq_rows, T, N - mmq_rows, K, ld, 0.0f, ldx, X_bf16);
+        gm.set_dense_mmq(true);
+        if (ct) g_cold.end("native-qkv-split", name, T, N, K);
+        return true;
+    }
     static const bool rpdbg = std::getenv("STRATA_RP_DEBUG") != nullptr;   // port debug: which projections take this entry
     if (rpdbg) { static long n = 0; if (n++ < 30)
         std::fprintf(stderr, "rp dbg: native_proj %s type %d [N %lld K %lld] T %lld\n", name.c_str(),
@@ -6791,7 +6820,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #endif
                     if (!qkvz_cat_done) {
-                        if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf, qkv_q_rows(g, *wqkv))) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) g.ssm_conv_channels, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
 #endif
@@ -11925,7 +11954,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     ss_cur.flush_gdn_deferred_layer(gdn_index, cs);
                     float* state = ss_cur.gdn_state + (size_t) (gdn_index - ss_cur.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
-                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, sl.n, v.name("attn_qkv.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, sl.n, v.name("attn_qkv.weight"), err, 0, 0, nullptr, qkv_q_rows(g, *wqkv))) return false;
                     if (!native_proj(m.gemm, wg, m.mixed_h, m.z, sl.n, v.name("attn_gate.weight"), err)) return false;
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, sl.n, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, sl.n, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
@@ -13287,7 +13316,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ssp->flush_gdn_deferred_layer(gdn_index, cs);
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf, qkv_q_rows(g, *wqkv))) return false;
                         if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
