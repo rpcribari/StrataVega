@@ -1139,6 +1139,12 @@ if(STRATA_NATIVE_EXPERTS)
     target_include_directories(native_expert_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_expert_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
     endif()
+    if(STRATA_MMQ AND TARGET strata_mmq AND TARGET strata_prefill)
+      # Lisa (Dec 26): the gfx906 dense-projection three-way bench (native FP16 vs MMQ int8 dot vs rp repack).
+      add_executable(dense_mmq_bench src/prefill/dense_mmq_bench.cu)
+      target_include_directories(dense_mmq_bench PRIVATE ${_strata_gpu_include_directories})
+      target_link_libraries(dense_mmq_bench PRIVATE strata_prefill strata_mmq strata_engine strata_kernels strata_kernels_cpu strata_artifact ggml-cpu ggml-base ${_strata_gpu_runtime_target})
+    endif()
     if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60 AND TARGET ggml-base)
       # STRATA_EXPERT_NIBBLE (include/strata/core/expert_nibble.hpp): the 4-bit gate/up expert slots against the
       # production kernels and the GGUF blobs, bit for bit, on a real model's layers (needs a GP100); --header: the
