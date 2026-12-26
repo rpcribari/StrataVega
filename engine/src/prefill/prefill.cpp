@@ -4886,6 +4886,10 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
         return e ? e[0] == '1' : true;
     }();
     if (qkv_split && mmq_rows > 0 && mmq_rows < w->ne1 && w->ne0 % 256 == 0) {
+        static bool logged = false;
+        if (!logged) { logged = true;
+            std::fprintf(stderr, "prefill gemm: attn_qkv split — %lld of %lld rows on the int8 lane, K/V FP16\n",
+                         (long long) mmq_rows, (long long) w->ne1); }
         const int64_t N = w->ne1, K = w->ne0;
         const int64_t ld = ldy > 0 ? ldy : N;
         const auto* blocks = static_cast<const uint8_t*>(w->native_data);
